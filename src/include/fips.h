@@ -26,7 +26,7 @@ int openssl_in_fips_mode(void);
  * present).
  */
 void fips_get_indicator(void);
-void fips_init(void);
+int fips_init(void);
 
 /*
  * Powerup tests: crypto algorithm test, SW/FW integrity test, critical

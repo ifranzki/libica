@@ -36,6 +36,88 @@
 OSSL_LIB_CTX *openssl_libctx;
 OSSL_PROVIDER *openssl_provider;
 int openssl3_initialized = 0;
+static pthread_mutex_t openssl3_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+/*
+ * Set while the current thread is inside openssl3_init(). A provider loaded
+ * during initialization may call back into libica, which would end up in
+ * openssl3_init() again and deadlock on the (non-recursive) mutex.
+ */
+static __thread int openssl3_init_in_progress;
+
+int openssl3_init(void)
+{
+	int rc = 0;
+
+	if (openssl3_init_in_progress)
+		return -1;
+
+	pthread_mutex_lock(&openssl3_init_mutex);
+	if (openssl3_initialized && openssl_libctx != NULL)
+		goto out;
+
+	openssl3_init_in_progress = 1;
+
+	/*
+	 * OpenSSL >= 3.0:
+	 * Create a separate library context for libica's use of OpenSSL services
+	 * and explicitly load the 'default' or 'fips' provider for this context.
+	 *
+	 * Ensure OpenSSL is initialized and the OpenSSL config is loaded
+	 * BEFORE creating the library context. Otherwise the OpenSSL config
+	 * is loaded later, which may cause that all configured providers
+	 * are also loaded into the library context. We need to make sure that
+	 * only the default or fips provider is loaded in the library context.
+	 *
+	 * Also make sure that OpenSSL initialization happens AFTER the
+	 * mechanism list has been initialized and the fips indicator has been
+	 * obtained. OPENSSL_init_crypto may load configured providers, and a
+	 * provider might use libica in its initialization function. It must
+	 * be ensured that libica has been initialized that far before OpenSSL
+	 * is initialized, so that such libica calls from providers can be
+	 * fulfilled and return correct information.
+	 *
+	 * The remaining FIPS initialization (fips provider load, power on self
+	 * tests, etc) must still happen after OpenSSL initialization, because
+	 * that relies on OpenSSL being initialized.
+	 */
+	OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CONFIG, NULL);
+
+	__atomic_store_n(&openssl_libctx, OSSL_LIB_CTX_new(), __ATOMIC_RELEASE);
+	if (openssl_libctx == NULL) {
+		syslog(LOG_ERR, "Libica: failed to create openssl lib context\n");
+		rc = -1;
+		goto done;
+	}
+
+#ifdef ICA_FIPS
+	/* Note: the FIPS power-up tests are not repeated on re-initialization. */
+	if (fips_init() != 0)
+		goto fail;
+#else
+	openssl_provider = OSSL_PROVIDER_load(openssl_libctx, "default");
+	if (openssl_provider == NULL) {
+		syslog(LOG_ERR, "Libica: failed to load default provider\n");
+		goto fail;
+	}
+#endif
+
+	__atomic_store_n(&openssl3_initialized, 1, __ATOMIC_RELEASE);
+	goto done;
+
+fail:
+	if (openssl_provider != NULL)
+		OSSL_PROVIDER_unload(openssl_provider);
+	openssl_provider = NULL;
+	OSSL_LIB_CTX_free(openssl_libctx);
+	__atomic_store_n(&openssl_libctx, NULL, __ATOMIC_RELEASE);
+	rc = -1;
+
+done:
+	openssl3_init_in_progress = 0;
+out:
+	pthread_mutex_unlock(&openssl3_init_mutex);
+	return rc;
+}
 #endif
 
 pthread_rwlock_t fips_list_lock;
@@ -69,15 +151,24 @@ void end_sigill_section(struct sigaction *oldact, sigset_t *oldset)
 }
 
 
+/*
+ * Frees the OpenSSL 3 library context. libica re-initializes it lazily on the
+ * next operation that needs it. Must not be called while other threads are
+ * executing libica operations.
+ */
 void ica_cleanup(void)
 {
 #if OPENSSL_VERSION_PREREQ(3, 0)
+	pthread_mutex_lock(&openssl3_init_mutex);
+	/* Publish "not initialized" before freeing, see BEGIN_OPENSSL_LIBCTX */
+	__atomic_store_n(&openssl3_initialized, 0, __ATOMIC_RELEASE);
 	if (openssl_provider != NULL)
 		OSSL_PROVIDER_unload(openssl_provider);
 	openssl_provider = NULL;
 	if (openssl_libctx != NULL)
 		OSSL_LIB_CTX_free(openssl_libctx);
-	openssl_libctx = NULL;
+	__atomic_store_n(&openssl_libctx, NULL, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&openssl3_init_mutex);
 #endif
 }
 
@@ -85,6 +176,7 @@ void __attribute__ ((constructor)) icainit(void)
 {
 	int value;
 	const char *ptr;
+	int ossl_ok __attribute__((unused)) = 1;
 
 	/* some init stuff but only when application is NOT icastats */
 	if (!strcmp(program_invocation_name, "icastats"))
@@ -126,66 +218,29 @@ void __attribute__ ((constructor)) icainit(void)
 
 	s390_initialize_functionlist();
 
-#if OPENSSL_VERSION_PREREQ(3, 0)
-	/*
-	 * OpenSSL >= 3.0:
-	 * Create a separate library context for libica's use of OpenSSL services
-	 * and explicitly load the 'default' or 'fips' provider for this context.
-	 *
-	 * Ensure OpenSSL is initialized and the OpenSSL config is loaded
-	 * BEFORE creating the library context. Otherwise the OpenSSL config
-	 * is loaded later, which may cause that all configured providers
-	 * are also loaded into the library context. We need to make sure that
-	 * only the default or fips provider is loaded in the library context.
-	 *
-	 * Also make sure that OpenSSL initialization happens AFTER the
-	 * mechanism list has been initialized and the fips indicator has been
-	 * obtained. OPENSSL_init_crypto may load configured providers, and a
-	 * provider might use libica in its initialization function. It must
-	 * be ensured that libica has been initialized that far before OpenSSL
-	 * is initialized, so that such libica calls from providers can be
-	 * fulfilled and return correct information.
-	 *
-	 * The remaining FIPS initialization (fips provider load, power on self
-	 * tests, etc) must still happen after OpenSSL initialization, because
-	 * that relies on OpenSSL being initialized.
-	 */
-	OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CONFIG, NULL);
-
-	openssl_libctx = OSSL_LIB_CTX_new();
-	if (openssl_libctx == NULL) {
-		syslog(LOG_ERR, "Libica: failed to create openssl lib context\n");
-		return;
-	}
-#endif
-
 #ifdef ICA_FIPS
 	if (pthread_rwlock_init(&fips_list_lock, NULL) != 0) {
 		syslog(LOG_ERR, "Initializing fips_list_lock failed.\n");
 		return;
 	}
+#endif
 
+#if OPENSSL_VERSION_PREREQ(3, 0)
+	/* On failure the constructor continues; operations retry lazily. */
+	ossl_ok = (openssl3_init() == 0);
+#elif defined(ICA_FIPS)
 	fips_init();
 #endif
 
-#if OPENSSL_VERSION_PREREQ(3, 0)
-	openssl3_initialized = 1;
-#endif
-
-
 #ifdef ICA_FIPS
-	if (fips & ICA_FIPS_MODE)
+	/*
+	 * The KATs use the OpenSSL library context. If it could not be created,
+	 * skip them instead of latching a spurious CRYPTOALG error.
+	 */
+	if ((fips & ICA_FIPS_MODE) && ossl_ok)
 		fips_powerup_tests();
 #else
-#if OPENSSL_VERSION_PREREQ(3, 0)
-	openssl_provider = OSSL_PROVIDER_load(openssl_libctx, "default");
-	if (openssl_provider == NULL) {
-		syslog(LOG_ERR, "Libica: failed to load default provider\n");
-		return;
-	}
-#endif
-
-	/* The fips_powerup_tests() include the ica_drbg_health_test(). */
+	/* The DRBG health test does not depend on OpenSSL, always run it. */
 	ica_drbg_health_test(ica_drbg_generate, 256, true,
 				     ICA_DRBG_SHA512);
 #endif /* ICA_FIPS */

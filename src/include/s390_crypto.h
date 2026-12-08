@@ -49,14 +49,23 @@ int s390_get_functionlist(libica_func_list_element *pmech_list,
 
 #if OPENSSL_VERSION_PREREQ(3, 0)
 extern int openssl3_initialized;
+int openssl3_init(void);
+
 #define BEGIN_OPENSSL_LIBCTX(ossl_ctx, rc)                                  \
         do {                                                                \
-            if (ossl_ctx == NULL || openssl3_initialized == 0) {            \
-                 printf("lib ctx null or openssl 3 not initialized\n");     \
-                 (rc) = EFAULT;                                             \
-                 break;                                                     \
+            OSSL_LIB_CTX *libica_ctx =                                      \
+                __atomic_load_n(&(ossl_ctx), __ATOMIC_ACQUIRE);             \
+            if (libica_ctx == NULL ||                                       \
+                __atomic_load_n(&openssl3_initialized,                      \
+                                __ATOMIC_ACQUIRE) == 0) {                   \
+                if (openssl3_init() != 0 ||                                 \
+                    (libica_ctx = __atomic_load_n(&(ossl_ctx),              \
+                                        __ATOMIC_ACQUIRE)) == NULL) {       \
+                    (rc) = EFAULT;                                          \
+                    break;                                                  \
+                }                                                           \
             }                                                               \
-            OSSL_LIB_CTX *prev_ctx = OSSL_LIB_CTX_set0_default((ossl_ctx)); \
+            OSSL_LIB_CTX *prev_ctx = OSSL_LIB_CTX_set0_default(libica_ctx); \
             if (prev_ctx == NULL) {                                         \
                 (rc) = EFAULT;                                              \
                 printf("OSSL_LIB_CTX_set0_default failed\n");               \

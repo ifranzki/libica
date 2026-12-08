@@ -277,7 +277,7 @@ fips_get_indicator(void)
 	}
 }
 
-void
+int
 fips_init(void)
 {
 	if (fips & ICA_FIPS_MODE) {
@@ -295,22 +295,22 @@ fips_init(void)
 		if (!OSSL_LIB_CTX_load_config(openssl_libctx, LIBICA_FIPS_CONFIG)) {
 			syslog(LOG_ERR, "Libica failed to load openssl fips config %s\n",
 					LIBICA_FIPS_CONFIG);
-			fips = ICA_FIPS_INTEGRITY;
-			return;
+			fips |= ICA_FIPS_INTEGRITY;
+			return -1;
 		}
 #endif
 
 		openssl_provider = OSSL_PROVIDER_load(openssl_libctx, "fips");
 		if (openssl_provider == NULL) {
 			syslog(LOG_ERR, "Libica failed to load fips provider.\n");
-			fips = ICA_FIPS_INTEGRITY;
-			return;
+			fips |= ICA_FIPS_INTEGRITY;
+			return -1;
 		}
 
 		if (!EVP_set_default_properties(openssl_libctx, "fips=yes")) {
 			syslog(LOG_ERR, "Libica failed to set default properties 'fips=yes'\n");
-			fips = ICA_FIPS_INTEGRITY;
-			return;
+			fips |= ICA_FIPS_INTEGRITY;
+			return -1;
 		}
 #endif
 	} else {
@@ -321,10 +321,11 @@ fips_init(void)
 		if (openssl_provider == NULL) {
 			syslog(LOG_ERR, "Libica: failed to load default provider\n");
 			fips |= ICA_FIPS_INTEGRITY;
-			return;
+			return -1;
 		}
 #endif
 	}
+	return 0;
 }
 
 #ifndef ICA_INTERNAL_TEST
